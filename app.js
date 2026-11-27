@@ -1112,8 +1112,9 @@ const radar = {
     this.map.createPane("labels").style.zIndex = 650;
     this.map.getPane("labels").style.pointerEvents = "none";
 
+    // Esri's dark canvas, recoloured in CSS (.basemap): black by night, white by day, grey lines
     const opts = { maxZoom: 16, maxNativeZoom: 16 };
-    this.base = L.tileLayer(BASEMAP, { ...opts, style: "World_Dark_Gray_Base",
+    this.base = L.tileLayer(BASEMAP, { ...opts, style: "World_Dark_Gray_Base", className: "basemap",
       attribution: "Esri, HERE, Garmin, © OpenStreetMap · ECCC" }).addTo(this.map);
     this.labels = L.tileLayer(BASEMAP, { ...opts, style: "World_Dark_Gray_Reference", pane: "labels" });
     this.coverage = L.tileLayer.wms(GEOMET, {
@@ -1148,10 +1149,10 @@ const radar = {
     else this.map.flyTo(ll, Math.max(this.map.getZoom(), 7), { duration: 0.8 });
   },
 
+  /** Town names and H / L symbols: light on the night map, dark on the day map. */
   applyTheme() {
     if (!this.map) return;
     const shade = document.documentElement.dataset.theme === "night" ? "Dark" : "Light";
-    this.base.setUrl(BASEMAP.replace("{style}", `World_${shade}_Gray_Base`));
     this.labels.setUrl(BASEMAP.replace("{style}", `World_${shade}_Gray_Reference`));
     this.updateCentres();
   },
@@ -1322,8 +1323,8 @@ function applyTheme() {
   if (document.documentElement.dataset.theme === theme) return;
   document.documentElement.dataset.theme = theme;
   document.querySelector('meta[name="theme-color"]').content = theme === "night" ? "#000000" : "#ffffff";
-  radar.applyTheme();
   drawCharts();
+  radar.applyTheme();
 }
 
 /* ============================================================

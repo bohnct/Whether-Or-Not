@@ -231,6 +231,11 @@ svg.sun-arc { flex: none; width: 100%; height: 42px; margin: 2px 0 4px; overflow
 /* ---------- Map (radar / pressure) ---------- */
 .view-map { position: fixed; inset: 0; bottom: var(--tab-h); z-index: 1; }
 #map { position: absolute; inset: 0; background: var(--bg); }
+/* Esri's dark canvas draws water, rivers and borders darker than the land: invert, then push
+   the land to black so those features stay as grey lines; by day, flip that to white */
+.basemap { filter: grayscale(1) invert(1) brightness(.57) contrast(7.6); }
+[data-theme="day"] .basemap { filter: grayscale(1) invert(1) brightness(.57) contrast(7.6) invert(1); }
+[data-theme="day"] .isobars { filter: saturate(1.8) brightness(.68); } /* pale lines need more contrast on the white map */
 .leaflet-container { font-family: var(--font); }
 .leaflet-control-attribution { font-size: 9px; background: var(--bg) !important; color: var(--muted); }
 .leaflet-control-attribution a { color: var(--muted); }
@@ -260,7 +265,6 @@ svg.sun-arc { flex: none; width: 100%; height: 42px; margin: 2px 0 4px; overflow
 .legend.pressure div { display: flex; align-items: center; gap: 8px; }
 .legend.pressure b { width: 14px; text-align: center; font-size: .95rem; color: var(--text); }
 .legend.pressure .iso { width: 14px; height: 3px; background: linear-gradient(90deg, #2f6bff, #19c37d, #e6d800, #ff9500); }
-[data-theme="day"] .isobars { filter: saturate(1.8) brightness(.68); } /* pale lines need more contrast on the light map */
 .legend.pressure .unit { margin-top: 0; padding-left: 22px; }
 
 .player {
