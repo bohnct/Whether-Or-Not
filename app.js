@@ -842,27 +842,30 @@ function dataStatus() {
   const rows = [];
 
   const seen = wx.observed;
-  rows.push(["Current conditions", seen ? `${wx.current.station || "Station"} · ${ago(seen)}` : "No time given",
+  rows.push(["Current conditions", seen ? `${wx.current.station || "Station"} · ${ago(seen)}${now - seen < STALE_OBS ? "" : " (late)"}` : "No time given",
     seen && now - seen < STALE_OBS ? "ok" : "bad"]);
 
   const o = check.obs;
   rows.push(["Station history",
-    !o ? "Loading…" : o.failed ? "Couldn't load" : !o.last ? "No readings from this station" : `Last reading ${ago(o.last)}`,
+    !o ? "Loading…" : o.failed ? "Couldn't load" : !o.last ? "No readings from this station"
+      : `Last reading ${ago(o.last)}${now - o.last < STALE_OBS ? "" : " (late)"}`,
     !o ? "wait" : o.last && now - o.last < STALE_OBS ? "ok" : "bad"]);
 
   const hours = wx.hourly.length, periods = wx.periods.length;
   const fresh = wx.issued && now - wx.issued < STALE_FORECAST, whole = hours >= 20 && periods >= 10;
   rows.push(["EC forecast",
-    `${wx.issued ? `Issued ${ago(wx.issued)}` : "No issue time"} · ${hours} h hourly · ${periods} periods${whole ? "" : " (incomplete)"}`,
+    `${wx.issued ? `Issued ${ago(wx.issued)}` : "No issue time"} · ${hours} h hourly · ${periods} periods` +
+    `${whole ? "" : " (incomplete)"}${fresh ? "" : " (old)"}`,
     fresh && whole ? "ok" : "bad"]);
 
   const m = check.model;
   if (!m) rows.push(["Model forecast", "Loading…", "wait"]);
   else if (m.failed) rows.push(["Model forecast", "Couldn't load — charts stop where EC's hourly forecast ends", "bad"]);
   else {
-    const full = m.end && m.end >= now + 160 * HOUR;
+    // Complete when it reaches the end of the run: 7 days after the GDPS run started (3½ for RDPS)
+    const full = m.end && m.end >= (m.gdps ? m.gdps + 165 * HOUR : m.rdps + 81 * HOUR);
     const notes = [m.rdpsOlder || m.gdpsOlder ? "newest run incomplete, using the one before" : "",
-      !m.gdps ? "no 7-day model" : ""].filter(Boolean);
+      !m.gdps ? "no 7-day model" : "", full ? "" : "stops early"].filter(Boolean);
     rows.push(["Model forecast",
       `${m.gdps && m.gdps !== m.rdps ? `Runs from ${fmtWhen(m.rdps)} and ${fmtWhen(m.gdps)}` : `Run from ${fmtWhen(m.rdps)}`}` +
       ` · reaches ${m.end ? fmtDay(m.end) : "--"}` +
