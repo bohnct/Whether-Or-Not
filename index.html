@@ -29,13 +29,13 @@
   <main>
     <!-- NOW: current values -->
     <section id="view-now" class="view" hidden>
+      <!-- Sky, temperature and feels like side by side; today's low → high below -->
       <div class="now-summary card">
-        <div id="nowIcon"></div>
-        <div class="now-temp"><span id="nowTemp">--</span><span class="deg">°</span></div>
-        <div class="now-text">
-          <p id="nowCond"></p>
-          <p id="nowUpdated" class="updated"></p>
-        </div>
+        <div class="now-sky"><div id="nowIcon"></div><p id="nowCond"></p></div>
+        <div class="now-big"><b id="nowTemp">--</b><span>Temperature</span></div>
+        <div class="now-big"><b id="nowFeels">--</b><span>Feels like</span></div>
+        <div class="now-range" id="nowRange"></div>
+        <p id="nowUpdated" class="updated"></p>
       </div>
       <div class="tiles" id="nowTiles"></div>
       <div class="card text-forecast" id="nowText"></div>

@@ -780,15 +780,47 @@ function fitTopBar() {
   document.documentElement.style.setProperty("--top-h", `${$(".topbar").offsetHeight}px`);
 }
 
-/** The Now page: one small square per current value. */
+/** Compass for the wind tile: the direction in the middle, a marker on the side it blows from. */
+function compassSvg(dir) {
+  const deg = compassDeg(dir);
+  const marker = deg == null ? "" : `<path class="from" d="M28 3L42 3L35 15Z" transform="rotate(${deg} 35 35)"/>`;
+  return `<svg class="compass" viewBox="0 0 70 70"><circle cx="35" cy="35" r="28"/>` +
+    `<path class="tick north" d="M35 4v6"/><path class="tick" d="M35 60v6M60 35h6M4 35h6"/>${marker}` +
+    `<text x="35" y="36" class="${deg == null ? "calm" : ""}">${deg == null ? "Calm" : dir}</text></svg>`;
+}
+
+/** The sun's path from sunrise to sunset, drawn solid up to now. */
+function sunArcSvg(rise, set, now) {
+  const f = rise && set ? (now - rise) / (set - rise) : -1;
+  let done = "";
+  if (f > 0 && f < 1) {                                 // daytime: solid along the same arc, dot at the sun
+    const x = (100 - 80 * Math.cos(Math.PI * f)).toFixed(1), y = (44 - 40 * Math.sin(Math.PI * f)).toFixed(1);
+    done = `<path class="done" d="M20 44A80 40 0 0 1 ${x} ${y}"/><circle cx="${x}" cy="${y}" r="5"/>`;
+  }
+  return `<svg class="sun-arc" viewBox="0 0 200 48"><path class="ground" d="M6 44H194"/>` +
+    `<path class="path" d="M20 44A80 40 0 0 1 180 44"/>${done}</svg>`;
+}
+
+/** The Now page: the temperature card, then one tile per kind of value. */
 function renderTiles() {
   const wx = state.wx, c = wx.current, s = state.series, now = Date.now();
   const deg = (v) => (v == null ? "--" : `${temp(v)}°`);
   const time = (t) => (t ? fmtTime(new Date(t)) : "--");
 
+  // Temperature and feels like at the same size: in winter the wind chill matters as much
+  const cur = c.temp ?? wx.hourly[0]?.temp;
   const feels = (s?.temp.feelsObs && valueAt({ obs: s.temp.feelsObs, fc: s.temp.feelsFc }, now))
-    ?? c.feels ?? (c.temp != null ? feelsLike(c.temp, c.wind ?? 0, c.humidity) : null);
+    ?? c.feels ?? (cur != null ? feelsLike(cur, c.wind ?? 0, c.humidity) : null);
+  $("#nowTemp").textContent = deg(cur);
+  $("#nowFeels").textContent = deg(feels);
+
+  // Today's low → high, the dot at the current temperature
   const high = wx.periods.find((p) => !p.night), low = wx.periods.find((p) => p.night);
+  const lo = Math.min(...[low?.temp, cur].filter((v) => v != null));
+  const hi = Math.max(...[high?.temp, cur].filter((v) => v != null));
+  const at = isFinite(lo) && hi > lo ? ((cur - lo) / (hi - lo)) * 100 : 50;
+  $("#nowRange").innerHTML = low || high
+    ? `<span>L ${deg(low?.temp)}</span><i style="--at:${at.toFixed(0)}%"></i><span>H ${deg(high?.temp)}</span>` : "";
   const uv = wx.periods.find((p) => p.uv != null);
   const chance = s?.precip.chance?.find((b) => b[1] > now);
   // Rain (mm) and snow (cm) expected over the next 24 hours
@@ -796,30 +828,32 @@ function renderTiles() {
   const rainSnow = expected
     ? `${Charts.amount(expected[0])}<small>mm</small> ${Charts.amount(expected[1])}<small>cm</small>` : "--";
 
-  // One row per kind of data
-  const tiles = [
-    ["temp", "Feels like", deg(feels), ""],
-    ["temp", "High / Low", `${deg(high?.temp)} / ${deg(low?.temp)}`, high?.label || ""],
-    ["hum", "Dew point", deg(c.dewpoint), ""],
-
-    ["precip", "Precip", chance ? `${chance[2]}%` : "--", chance?.[2] ? chance[3].replace(/^./, (m) => m.toUpperCase()) : "Next hour"],
-    ["precip", "Rain / Snow", rainSnow, "Next 24 h", "pair"],
-    ["hum", "Humidity", c.humidity == null ? "--" : `${Math.round(c.humidity)}%`, ""],
-
-    ["wind", "Wind", c.wind == null ? "--" : `${wind(c.wind)}`, [c.dir, windUnit()].filter(Boolean).join(" · ")],
-    ["wind", "Gusts", c.gust ? `${wind(c.gust)}` : "None", c.gust ? windUnit() : ""],
-    ["pres", "Pressure", c.pressure == null ? "--" : c.pressure.toFixed(1), ["kPa", c.tendency].filter(Boolean).join(" · ")],
-
-    ["sun", "UV index", uv ? `${uv.uv}` : "--", (uv?.uvCategory || uv?.label || "").replace(/^./, (m) => m.toUpperCase())],
-    ["sun", "Sunrise", time(wx.sunrise), ""],
-    ["sun", "Sunset", time(wx.sunset), ""],
-  ];
-  $("#nowTiles").innerHTML = tiles.map(([kind, label, value, note, style = ""]) => `
+  const square = (kind, label, value, note, style = "") => `
     <div class="tile card" data-kind="${kind}">
       <span class="tile-label">${label}</span>
       <b class="tile-value ${style}">${value}</b>
       <span class="tile-note">${note}</span>
-    </div>`).join("");
+    </div>`;
+  const wide = (kind, label, body, cls = "") => `
+    <div class="tile wide card" data-kind="${kind}">
+      <span class="tile-label">${label}</span>
+      <div class="wide-body ${cls}">${body}</div>
+    </div>`;
+
+  $("#nowTiles").innerHTML = [
+    square("precip", "Precip", chance ? `${chance[2]}%` : "--", chance?.[2] ? chance[3].replace(/^./, (m) => m.toUpperCase()) : "Next hour"),
+    square("precip", "Rain / Snow", rainSnow, "Next 24 h", "pair"),
+    square("hum", "Humidity", c.humidity == null ? "--" : `${Math.round(c.humidity)}%`, c.dewpoint == null ? "" : `Dew point ${deg(c.dewpoint)}`),
+
+    wide("wind", "Wind", compassSvg(c.wind ? c.dir : null) + `<div class="wind-nums">` +
+      `<b>${c.wind == null ? "--" : wind(c.wind)} <small>${windUnit()}</small></b>` +
+      `<span><small>Gusts</small> ${c.gust ? wind(c.gust) : "None"}</span></div>`),
+    square("pres", "Pressure", c.pressure == null ? "--" : c.pressure.toFixed(1), ["kPa", c.tendency].filter(Boolean).join(" · ")),
+
+    wide("sun", "Sun", sunArcSvg(wx.sunrise, wx.sunset, now) +
+      `<div class="sun-times"><span><small>Rise</small> ${time(wx.sunrise)}</span><span><small>Set</small> ${time(wx.sunset)}</span></div>`, "sun-body"),
+    square("sun", "UV index", uv ? `${uv.uv}` : "--", (uv?.uvCategory || uv?.label || "").replace(/^./, (m) => m.toUpperCase())),
+  ].join("");
 }
 
 /* ---------- Data check: is each source recent, and is the forecast complete? ---------- */
@@ -909,7 +943,6 @@ function render() {
 
   // Now: current conditions and value tiles
   $("#nowIcon").innerHTML = icon(c.icon);
-  $("#nowTemp").textContent = temp(c.temp ?? wx.hourly[0]?.temp);
   $("#nowCond").textContent = c.cond;
   renderTiles();
 
