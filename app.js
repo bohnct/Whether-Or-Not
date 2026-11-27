@@ -147,10 +147,12 @@ async function fetchModel(lat, lon) {
     return null;
   }
 
-  async function series(m, ref, station, minPoints) {
+  // A run is complete once its temperatures reach the end of the model's range (EC gives them every 3 h)
+  async function series(m, ref, station, hours) {
     const { features = [] } = await getJSON(`${base(m)}&skipGeometry=true&limit=2000&ade_id=${station}` +
       `&reference_datetime=${ref}&properties=forecast_datetime,forecast_value,variable`);
-    if (features.filter((f) => f.properties.variable === "AirTemp").length < minPoints) return null;
+    const last = Math.max(...features.filter((f) => f.properties.variable === "AirTemp").map((f) => Date.parse(f.properties.forecast_datetime)));
+    if (!(last >= Date.parse(ref) + hours * HOUR)) return null;
     const out = {};
     for (const { properties: p } of features) (out[p.variable] ||= []).push([Date.parse(p.forecast_datetime), p.forecast_value]);
     Object.values(out).forEach((s) => s.sort((a, b) => a[0] - b[0]));
@@ -158,26 +160,27 @@ async function fetchModel(lat, lon) {
   }
 
   // Newest run first; a run that's still arriving is incomplete, so step back to the previous one
-  async function bestRun(m, stepHours, minPoints, station) {
+  async function bestRun(m, stepHours, hours, station) {
     const { features } = await getJSON(`${base(m)}&skipGeometry=true&limit=1&sortby=-reference_datetime&properties=reference_datetime`);
     const latest = Date.parse(features[0].properties.reference_datetime);
     for (let i = 0; i < 3; i++) {
       const ref = iso(latest - i * stepHours * HOUR);
       const st = station || (await nearestStation(m, ref));
-      const out = st && (await series(m, ref, st, minPoints));
-      if (out) return { station: st, ...out };
+      const out = st && (await series(m, ref, st, hours));
+      if (out) return { station: st, run: Date.parse(ref), older: i > 0, ...out };
     }
     return null;
   }
 
-  const rdps = await bestRun("rdps", 6, 70);
+  const rdps = await bestRun("rdps", 6, 84);
   if (!rdps) return null;
-  const gdps = await bestRun("gdps", 12, 100, rdps.station).catch(() => null);
+  const gdps = await bestRun("gdps", 12, 168, rdps.station).catch(() => null);
   const K = (s) => (s || []).map(([t, v]) => [t, v - 273.15]);
   return {
     station: rdps.station,
     temp: K(rdps.AirTemp), dew: K(rdps.DewPoint), wind: rdps.WindSpeed || [], dir: rdps.WindDir || [],
     tempLong: K(gdps?.AirTemp),
+    runs: { rdps: rdps.run, rdpsOlder: rdps.older, gdps: gdps?.run ?? null, gdpsOlder: !!gdps?.older },
   };
 }
 
@@ -225,16 +228,17 @@ async function fetchExpected(lat, lon) {
     const [, r0, s0] = out[out.length - 1];
     out.push([v[0], Math.max(r0, v[1] - startRain), Math.max(s0, v[2] - startSnow)]);
   }
-  return out;
+  // How many of the forecast times came back, so missing pieces can be flagged
+  return { run, got: out.length - 1, wanted: hours.length, list: out };
 }
 
 /** The expected amounts for a city, reusing a recent download. */
 async function loadExpected(city) {
   const key = `exp:${city[0]}`, saved = JSON.parse(localStorage.getItem(key) || "null");
-  if (saved && Date.now() - saved.at < HOUR) return saved.list;
-  const list = await fetchExpected(city[2], city[3]);
-  localStorage.setItem(key, JSON.stringify({ at: Date.now(), list }));
-  return list;
+  if (saved?.run && Date.now() - saved.at < HOUR) return saved;
+  const result = { at: Date.now(), ...(await fetchExpected(city[2], city[3])) };
+  localStorage.setItem(key, JSON.stringify(result));
+  return result;
 }
 
 function normalize(p) {
@@ -255,6 +259,8 @@ function normalize(p) {
     name: en(p.name),
     region: en(p.region),
     updated: Date.parse(p.lastUpdated),
+    observed: Date.parse(en(cc.timestamp)) || null,              // when the current conditions were measured
+    issued: Date.parse(en(p.forecastGroup?.timestamp)) || null,  // when the forecast was written
     current: {
       temp: num(cc.temperature?.value),
       cond: en(cc.condition) || hourly[0]?.cond || "",
@@ -766,6 +772,75 @@ function renderTiles() {
     </div>`).join("");
 }
 
+/* ---------- Data check: is each source recent, and is the forecast complete? ---------- */
+const STALE_OBS = 90 * 60e3;          // EC measures every hour; two missed reports is stale
+const STALE_FORECAST = 12 * HOUR;     // EC rewrites the forecast at least twice a day
+
+function ago(t) {
+  const min = Math.max(0, Math.round((Date.now() - t) / 60e3));
+  if (min < 1) return "just now";
+  if (min < 60) return `${min} min ago`;
+  const h = Math.round(min / 60);
+  return h < 48 ? `${h} h ago` : `${Math.round(h / 24)} days ago`;
+}
+const fmtWhen = (t) => new Date(t).toLocaleString([], { weekday: "short", hour: "numeric" });
+const fmtDay = (t) => new Date(t).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+
+/** One row per source: [name, what it says, "ok" | "bad" | "wait"]. */
+function dataStatus() {
+  const wx = state.wx, now = Date.now(), check = state.check || {};
+  const rows = [];
+
+  const seen = wx.observed;
+  rows.push(["Current conditions", seen ? `${wx.current.station || "Station"} · ${ago(seen)}` : "No time given",
+    seen && now - seen < STALE_OBS ? "ok" : "bad"]);
+
+  const o = check.obs;
+  rows.push(["Station history",
+    !o ? "Loading…" : o.failed ? "Couldn't load" : !o.last ? "No readings from this station" : `Last reading ${ago(o.last)}`,
+    !o ? "wait" : o.last && now - o.last < STALE_OBS ? "ok" : "bad"]);
+
+  const hours = wx.hourly.length, periods = wx.periods.length;
+  const fresh = wx.issued && now - wx.issued < STALE_FORECAST, whole = hours >= 20 && periods >= 10;
+  rows.push(["EC forecast",
+    `${wx.issued ? `Issued ${ago(wx.issued)}` : "No issue time"} · ${hours} h hourly · ${periods} periods${whole ? "" : " (incomplete)"}`,
+    fresh && whole ? "ok" : "bad"]);
+
+  const m = check.model;
+  if (!m) rows.push(["Model forecast", "Loading…", "wait"]);
+  else if (m.failed) rows.push(["Model forecast", "Couldn't load — charts stop where EC's hourly forecast ends", "bad"]);
+  else {
+    const full = m.end && m.end >= now + 160 * HOUR;
+    const notes = [m.rdpsOlder || m.gdpsOlder ? "newest run incomplete, using the one before" : "",
+      !m.gdps ? "no 7-day model" : ""].filter(Boolean);
+    rows.push(["Model forecast",
+      `${m.gdps && m.gdps !== m.rdps ? `Runs from ${fmtWhen(m.rdps)} and ${fmtWhen(m.gdps)}` : `Run from ${fmtWhen(m.rdps)}`}` +
+      ` · reaches ${m.end ? fmtDay(m.end) : "--"}` +
+      (notes.length ? ` (${notes.join("; ")})` : ""),
+      full && !m.gdpsOlder && !m.rdpsOlder ? "ok" : "bad"]);
+  }
+
+  const e = check.expected;
+  rows.push(["Rain / snow amounts",
+    !e ? "Loading…" : e.failed ? "Couldn't load" : `Run from ${fmtWhen(e.run)} · ${e.got} of ${e.wanted} times`,
+    !e ? "wait" : !e.failed && e.got >= e.wanted ? "ok" : "bad"]);
+  return rows;
+}
+
+/** A one-line summary under the current temperature, and the full list at the bottom of Now. */
+function renderStatus() {
+  if (!state.wx) return;
+  const rows = dataStatus();
+  const bad = rows.filter((r) => r[2] === "bad").length;
+  const line = $("#nowUpdated");
+  line.textContent = state.live == null ? "Updating…" : !state.live
+    ? `Saved data from ${state.fetchedAt ? ago(state.fetchedAt) : "earlier"} · not updated`
+    : `Updated ${ago(state.fetchedAt)}${bad ? ` · ${bad} data ${bad > 1 ? "issues" : "issue"} below` : ""}`;
+  line.classList.toggle("warn", state.live === false || (state.live && bad > 0));
+  $("#nowStatus").innerHTML = `<h3>Data</h3>` + rows.map(([name, text, s]) =>
+    `<div class="status-row ${s}"><i></i><b>${name}</b><span>${text}</span></div>`).join("");
+}
+
 function render() {
   const wx = state.wx;
   if (!wx) return;
@@ -787,6 +862,7 @@ function render() {
   // The official text forecast for the next two periods
   renderSky();
   $("#nowText").innerHTML = wx.periods.slice(0, 2).map((p) => `<p><b>${p.label}</b> ${p.text}</p>`).join("");
+  renderStatus();
 
   drawCharts();
   applyTheme();
@@ -811,35 +887,50 @@ async function load() {
     // Show the last saved data instantly, then refresh
     const cacheKey = `wx:${state.city[0]}`;
     const cached = JSON.parse(localStorage.getItem(cacheKey) || "null");
+    state.live = null;                                 // still updating
     if (cached) Object.assign(state, cached), render();
 
     state.wx = await fetchCityPage(state.city);
     state.series = buildSeries(state.wx);
     state.fetchedAt = Date.now();
+    state.live = true;
+    state.check = {};                                  // what each source returned, for the Data card
     render();
     loadSaskAlerts();
 
     // History and model data arrive a moment later
     const maxBack = Math.max(...Object.values(WINDOWS).map((w) => w[0]));
     const [obs, model] = await Promise.all([
-      fetchObservations(state.wx.current.stationCode, Date.now() - maxBack * HOUR).catch(() => []),
+      fetchObservations(state.wx.current.stationCode, Date.now() - maxBack * HOUR).catch(() => null),
       fetchModel(state.city[2], state.city[3]).catch(() => null),
     ]);
     state.modelStation = model?.station;
-    state.series = buildSeries(state.wx, obs, model);
-    const save = () => localStorage.setItem(cacheKey, JSON.stringify({ wx: state.wx, series: state.series, modelStation: state.modelStation }));
+    state.series = buildSeries(state.wx, obs || [], model);
+    state.check = {
+      obs: obs ? { last: obs.length ? obs[obs.length - 1].t : null } : { failed: true },
+      model: model ? { ...model.runs, end: state.series.temp.fc.at(-1)?.[0] } : { failed: true },
+    };
+    const save = () => localStorage.setItem(cacheKey, JSON.stringify({
+      wx: state.wx, series: state.series, modelStation: state.modelStation, check: state.check, fetchedAt: state.fetchedAt,
+    }));
     save();
     render();
 
     // Expected rain and snow take a few more seconds; the charts fill in when they arrive
     const city = state.city;
-    loadExpected(city).then((list) => {
+    loadExpected(city).then(({ list, run, got, wanted }) => {
       if (state.city !== city) return;
       state.series.precip.expected = list;
+      state.check.expected = { run, got, wanted };
       save();
       renderTiles();
+      renderStatus();
       drawCharts();
-    }).catch(() => {});
+    }).catch(() => {
+      if (state.city !== city) return;
+      state.check.expected = { failed: true };
+      renderStatus();
+    });
     if (radar.map) radar.centre();
   } catch (err) {
     console.error(err);
@@ -849,6 +940,8 @@ async function load() {
       openLocations();
     } else {
       toast(state.wx ? "Offline — showing last saved data" : err.message);
+      state.live = false;
+      renderStatus();
     }
   }
 }
@@ -1277,6 +1370,7 @@ function init() {
   $$(".tabbar button").forEach((b) => b.addEventListener("click", () => showView(b.dataset.view)));
   bindLocations();
   bindSaved();
+  setInterval(renderStatus, 60e3);                     // keep "x min ago" current
 
   // Radar controls
   $$("#mapMode button").forEach((b) => b.addEventListener("click", () => radar.setMode(b.dataset.mode)));

@@ -34,10 +34,13 @@
         <div class="now-temp"><span id="nowTemp">--</span><span class="deg">°</span></div>
         <div class="now-text">
           <p id="nowCond"></p>
+          <p id="nowUpdated" class="updated"></p>
         </div>
       </div>
       <div class="tiles" id="nowTiles"></div>
       <div class="card text-forecast" id="nowText"></div>
+      <!-- Is each source recent, and is the forecast complete? -->
+      <div class="card data-status" id="nowStatus"></div>
     </section>
 
     <!-- TODAY: 24 h back → 24 h ahead -->

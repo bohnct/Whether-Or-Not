@@ -1,6 +1,6 @@
 // Service worker: caches the app shell so it opens instantly and works offline.
 // Forecast data is cached by the app itself (localStorage); radar tiles are always live.
-const CACHE = "my-weather-v6";
+const CACHE = "my-weather-v7";
 const SHELL = [
   "./",
   "index.html",

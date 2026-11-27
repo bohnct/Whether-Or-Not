@@ -149,6 +149,18 @@ main { padding: calc(var(--top-h) + 12px) 16px calc(var(--tab-h) + 16px); max-wi
 
 .text-forecast { padding: 12px 14px; margin-top: 8px; font-size: .86rem; line-height: 1.45; color: var(--muted); }
 .text-forecast p { margin: 4px 0; }
+
+/* Data check: green when a source is recent and complete, orange when not */
+.updated { font-size: .74rem; color: var(--muted); }
+.updated.warn { color: #ff8a00; }
+.data-status { padding: 12px 14px; margin-top: 8px; font-size: .78rem; }
+.data-status h3 { margin: 0 0 6px; font-size: .7rem; text-transform: uppercase; letter-spacing: .12em; color: var(--muted); font-weight: 600; }
+.status-row { display: grid; grid-template-columns: 8px 1fr; gap: 1px 8px; align-items: center; padding: 6px 0; border-top: 1px solid var(--line); }
+.status-row i { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+.status-row.ok i { background: #19c37d; }
+.status-row.bad i { background: #ff8a00; }
+.status-row b { font-weight: 600; }
+.status-row span { grid-column: 2; color: var(--muted); line-height: 1.35; }
 .text-forecast b { color: var(--text); font-weight: 600; margin-right: 4px; }
 
 
