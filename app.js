@@ -184,19 +184,22 @@ async function fetchModel(lat, lon) {
   };
 }
 
+/** The newest GDPS run that GeoMet serves (ISO time). */
+async function latestRun() {
+  const caps = await (await fetch(`${GEOMET}?service=WMS&version=1.3.0&request=GetCapabilities&layer=GDPS_15km_Rain-Accum`)).text();
+  return new DOMParser().parseFromString(caps, "text/xml").querySelector('Dimension[name="reference_time"]').getAttribute("default");
+}
+
 /**
- * Expected rain (mm) and snow (cm) from now on, from EC's global model (GDPS) at this location:
- * [[time, rain so far, snow so far], ...]. Snow is liquid equivalent; 1 mm is about 1 cm of snow.
- * Sea-level pressure (kPa) comes from the same model run at the same times.
+ * Rain and snow accumulated since the start of the model run, and sea-level pressure, from EC's
+ * global model (GDPS) at this location: raw = [[time, rain mm, snow cm, pressure kPa], ...].
+ * Snow is liquid equivalent; 1 mm is about 1 cm of snow. A run never changes once published,
+ * so these are kept until the next run (twice a day) and "from now on" is worked out on use.
  */
-async function fetchExpected(lat, lon) {
+async function fetchRun(lat, lon, ref) {
   const d = 0.1, base = `${GEOMET}?service=WMS&version=1.3.0&request=GetFeatureInfo&crs=EPSG:4326` +
     `&bbox=${lat - d},${lon - d},${lat + d},${lon + d}&width=3&height=3&i=1&j=1&info_format=application/json`;
   const RAIN = "GDPS_15km_Rain-Accum", SNOW = "GDPS_15km_Snow-Accum", PRES = "GDPS_15km_Pressure_MSL";
-
-  // The latest model run, so every value below comes from the same forecast
-  const caps = await (await fetch(`${GEOMET}?service=WMS&version=1.3.0&request=GetCapabilities&layer=${RAIN}`)).text();
-  const ref = new DOMParser().parseFromString(caps, "text/xml").querySelector('Dimension[name="reference_time"]').getAttribute("default");
   const run = Date.parse(ref);
 
   // The server returns no feature where the accumulation is zero
@@ -204,44 +207,60 @@ async function fetchExpected(lat, lon) {
     const url = `${base}&layers=${layer}&query_layers=${layer}&time=${wmsTime(t)}&dim_reference_time=${ref}`;
     return (await getJSON(url)).features?.[0]?.properties.value ?? none;
   };
-  const kPa = (t) => point(PRES, t, null).then((pa) => (pa == null ? null : [t, pa / 1000])).catch(() => null);
-  const start = Math.floor(Date.now() / HOUR) * HOUR;
-  const [startRain, startSnow, startPres] = await Promise.all([point(RAIN, start), point(SNOW, start), kPa(start)]);
 
-  // Every 3 h for a day, every 6 h for the next two, then every 12 h out to a week
-  const h0 = Math.round((start - run) / HOUR), hours = [];
+  // From this hour: every 3 h for a day, every 6 h for the next two, then every 12 h out to a week
+  const h0 = Math.floor((Date.now() - run) / HOUR), hours = [h0];
   for (let h = Math.ceil((h0 + 1) / 3) * 3; h <= h0 + 168 && h <= 240; h += 3) {
     const ahead = h - h0;
     if (ahead <= 24 || (ahead <= 72 && h % 6 === 0) || h % 12 === 0) hours.push(h);
   }
-  const values = new Array(hours.length), pres = new Array(hours.length);
+  // The browser asks EC's server 6 things at a time, so more workers wouldn't be faster
+  const raw = new Array(hours.length);
   let next = 0;
   const worker = async () => {
     while (next < hours.length) {
       const i = next++, t = run + hours[i] * HOUR;
-      const [[r, s] = [], p] = await Promise.all([Promise.all([point(RAIN, t), point(SNOW, t)]).catch(() => []), kPa(t)]);
-      if (r != null) values[i] = [t, r, s];
-      pres[i] = p;
+      const [[r, s] = [], p] = await Promise.all([
+        Promise.all([point(RAIN, t), point(SNOW, t)]).catch(() => []),
+        point(PRES, t, null).catch(() => null),
+      ]);
+      raw[i] = [t, r ?? null, s ?? null, p == null ? null : p / 1000];
     }
   };
   await Promise.all(Array.from({ length: 6 }, worker));
-
-  const out = [[Date.now(), 0, 0]];
-  for (const v of values.filter(Boolean)) {
-    const [, r0, s0] = out[out.length - 1];
-    out.push([v[0], Math.max(r0, v[1] - startRain), Math.max(s0, v[2] - startSnow)]);
-  }
-  // How many of the forecast times came back, so missing pieces can be flagged
-  return { run, got: out.length - 1, wanted: hours.length, list: out, pressure: [startPres, ...pres].filter(Boolean) };
+  return { ref, run, raw };
 }
 
-/** The expected amounts for a city, reusing a recent download. */
-async function loadExpected(city) {
-  const key = `exp:${city[0]}`, saved = JSON.parse(localStorage.getItem(key) || "null");
-  if (saved?.pressure && Date.now() - saved.at < HOUR) return saved;
-  const result = { at: Date.now(), ...(await fetchExpected(city[2], city[3])) };
-  localStorage.setItem(key, JSON.stringify(result));
-  return result;
+/** Expected amounts from now on: [[time, rain since now, snow since now], ...]. */
+function expectedFrom(raw, now = Date.now()) {
+  const pts = raw.filter((p) => p[1] != null);
+  const r0 = Charts.valueAt(pts.map((p) => [p[0], p[1]]), now, DAY) ?? 0;
+  const s0 = Charts.valueAt(pts.map((p) => [p[0], p[2]]), now, DAY) ?? 0;
+  const out = [[now, 0, 0]];
+  for (const [t, r, s] of pts.filter((p) => p[0] > now)) {
+    const [, rp, sp] = out[out.length - 1];
+    out.push([t, Math.max(rp, r - r0), Math.max(sp, s - s0)]);
+  }
+  return out;
+}
+
+/**
+ * The model values for a city. Saved ones are passed on at once; GeoMet is asked (a quick
+ * check, at most every 30 min) whether a newer run is out, and only then is it downloaded.
+ */
+async function loadExpected(city, use) {
+  const key = `run:${city[0]}`, saved = JSON.parse(localStorage.getItem(key) || "null");
+  if (saved) use(saved);
+  if (saved && Date.now() - saved.checked < 30 * 60e3) return;
+  const ref = await latestRun();
+  // Same run: still good, unless it was fetched so long ago that the week no longer fits
+  if (saved?.ref === ref && Date.now() - saved.at < 12 * HOUR) {
+    localStorage.setItem(key, JSON.stringify({ ...saved, checked: Date.now() }));
+    return;
+  }
+  const fresh = { ...(await fetchRun(city[2], city[3], ref)), at: Date.now(), checked: Date.now() };
+  localStorage.setItem(key, JSON.stringify(fresh));
+  use(fresh);
 }
 
 function normalize(p) {
@@ -398,6 +417,21 @@ function joinPressure(obs, fc) {
   if (m == null) return after;
   const diff = last[1] - m;
   return [last, ...after.map(([t, v]) => [t, v + diff * Math.max(0, 1 - (t - last[0]) / DAY)])];
+}
+
+/** Put the model's rain, snow and pressure into the charts, tiles and Data card. */
+function applyRun() {
+  const d = state.runData, s = state.series;
+  if (!d || !s || !state.wx) return;
+  s.precip.expected = expectedFrom(d.raw);
+  s.pressure.fc = joinPressure(s.pressure.obs, d.raw.filter((p) => p[3] != null).map((p) => [p[0], p[3]]));
+  if (state.check) state.check.expected = {
+    run: d.run, wanted: d.raw.length,
+    got: d.raw.filter((p) => p[1] != null).length, pressure: d.raw.filter((p) => p[3] != null).length,
+  };
+  renderTiles();
+  renderStatus();
+  drawCharts();
 }
 
 /** Merge observations, the official forecast and model output into chart series. */
@@ -907,8 +941,22 @@ async function load() {
     state.live = null;                                 // still updating
     if (cached) Object.assign(state, cached), render();
 
+    // Model rain, snow and pressure: saved ones at once, a newer run when there is one
+    const city = state.city;
+    state.runData = null;
+    loadExpected(city, (data) => {
+      if (state.city !== city) return;
+      state.runData = data;
+      applyRun();
+    }).catch(() => {
+      if (state.city !== city) return;
+      if (!state.runData && state.check) state.check.expected = { failed: true };
+      renderStatus();
+    });
+
     state.wx = await fetchCityPage(state.city);
     state.series = buildSeries(state.wx);
+    applyRun();
     state.fetchedAt = Date.now();
     state.live = true;
     state.check = {};                                  // what each source returned, for the Data card
@@ -927,28 +975,11 @@ async function load() {
       obs: obs ? { last: obs.length ? obs[obs.length - 1].t : null } : { failed: true },
       model: model ? { ...model.runs, end: state.series.temp.fc.at(-1)?.[0] } : { failed: true },
     };
-    const save = () => localStorage.setItem(cacheKey, JSON.stringify({
+    applyRun();
+    localStorage.setItem(cacheKey, JSON.stringify({
       wx: state.wx, series: state.series, modelStation: state.modelStation, check: state.check, fetchedAt: state.fetchedAt,
     }));
-    save();
     render();
-
-    // Expected rain and snow take a few more seconds; the charts fill in when they arrive
-    const city = state.city;
-    loadExpected(city).then(({ list, run, got, wanted, pressure }) => {
-      if (state.city !== city) return;
-      state.series.precip.expected = list;
-      state.series.pressure.fc = joinPressure(state.series.pressure.obs, pressure);
-      state.check.expected = { run, got, wanted, pressure: pressure.length };
-      save();
-      renderTiles();
-      renderStatus();
-      drawCharts();
-    }).catch(() => {
-      if (state.city !== city) return;
-      state.check.expected = { failed: true };
-      renderStatus();
-    });
     if (radar.map) radar.centre();
   } catch (err) {
     console.error(err);
@@ -1389,6 +1420,7 @@ function init() {
   bindLocations();
   bindSaved();
   setInterval(renderStatus, 60e3);                     // keep "x min ago" current
+  Object.keys(localStorage).filter((k) => k.startsWith("exp:")).forEach((k) => localStorage.removeItem(k)); // old format
 
   // Radar controls
   $$("#mapMode button").forEach((b) => b.addEventListener("click", () => radar.setMode(b.dataset.mode)));
