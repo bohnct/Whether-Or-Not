@@ -154,10 +154,13 @@ const Charts = (() => {
     ctx.setLineDash([]);
 
     // --- Lines
+    // maxGap only applies to measurements; model forecast steps (3 h, then 12 h) are always joined
+    const FC_GAP = 13 * HOUR;
+    const obsEnd = (o.obs || []).length ? o.obs[o.obs.length - 1][0] : -Infinity;
     const path = (pts) => {
       ctx.beginPath();
       pts.forEach(([t, v], i) => {
-        const gap = i && t - pts[i - 1][0] > (o.maxGap ?? 7 * HOUR);
+        const gap = i && t - pts[i - 1][0] > (t > obsEnd ? FC_GAP : o.maxGap ?? 7 * HOUR);
         i && !gap ? ctx.lineTo(x(t), y(v)) : ctx.moveTo(x(t), y(v));
       });
     };
@@ -235,7 +238,7 @@ const Charts = (() => {
       const cx = Math.round(x(o.cursor)) + 0.5;
       ctx.strokeStyle = c.text; ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
       ctx.beginPath(); ctx.moveTo(cx, top - 6); ctx.lineTo(cx, bottom); ctx.stroke(); ctx.setLineDash([]);
-      const v = valueAt(line, o.cursor, o.maxGap);
+      const v = valueAt(line, o.cursor, o.cursor > obsEnd ? FC_GAP : o.maxGap);
       if (v != null && !o.precip) {
         ctx.fillStyle = c.bg; ctx.strokeStyle = c.text; ctx.lineWidth = 2;
         ctx.beginPath(); ctx.arc(cx, y(v), 3.5, 0, 7); ctx.fill(); ctx.stroke();

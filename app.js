@@ -187,11 +187,12 @@ async function fetchModel(lat, lon) {
 /**
  * Expected rain (mm) and snow (cm) from now on, from EC's global model (GDPS) at this location:
  * [[time, rain so far, snow so far], ...]. Snow is liquid equivalent; 1 mm is about 1 cm of snow.
+ * Sea-level pressure (kPa) comes from the same model run at the same times.
  */
 async function fetchExpected(lat, lon) {
   const d = 0.1, base = `${GEOMET}?service=WMS&version=1.3.0&request=GetFeatureInfo&crs=EPSG:4326` +
     `&bbox=${lat - d},${lon - d},${lat + d},${lon + d}&width=3&height=3&i=1&j=1&info_format=application/json`;
-  const RAIN = "GDPS_15km_Rain-Accum", SNOW = "GDPS_15km_Snow-Accum";
+  const RAIN = "GDPS_15km_Rain-Accum", SNOW = "GDPS_15km_Snow-Accum", PRES = "GDPS_15km_Pressure_MSL";
 
   // The latest model run, so every value below comes from the same forecast
   const caps = await (await fetch(`${GEOMET}?service=WMS&version=1.3.0&request=GetCapabilities&layer=${RAIN}`)).text();
@@ -199,12 +200,13 @@ async function fetchExpected(lat, lon) {
   const run = Date.parse(ref);
 
   // The server returns no feature where the accumulation is zero
-  const point = async (layer, t) => {
+  const point = async (layer, t, none = 0) => {
     const url = `${base}&layers=${layer}&query_layers=${layer}&time=${wmsTime(t)}&dim_reference_time=${ref}`;
-    return (await getJSON(url)).features?.[0]?.properties.value ?? 0;
+    return (await getJSON(url)).features?.[0]?.properties.value ?? none;
   };
+  const kPa = (t) => point(PRES, t, null).then((pa) => (pa == null ? null : [t, pa / 1000])).catch(() => null);
   const start = Math.floor(Date.now() / HOUR) * HOUR;
-  const [startRain, startSnow] = await Promise.all([point(RAIN, start), point(SNOW, start)]);
+  const [startRain, startSnow, startPres] = await Promise.all([point(RAIN, start), point(SNOW, start), kPa(start)]);
 
   // Every 3 h for a day, every 6 h for the next two, then every 12 h out to a week
   const h0 = Math.round((start - run) / HOUR), hours = [];
@@ -212,13 +214,14 @@ async function fetchExpected(lat, lon) {
     const ahead = h - h0;
     if (ahead <= 24 || (ahead <= 72 && h % 6 === 0) || h % 12 === 0) hours.push(h);
   }
-  const values = new Array(hours.length);
+  const values = new Array(hours.length), pres = new Array(hours.length);
   let next = 0;
   const worker = async () => {
     while (next < hours.length) {
       const i = next++, t = run + hours[i] * HOUR;
-      const [r, s] = await Promise.all([point(RAIN, t), point(SNOW, t)]).catch(() => []);
+      const [[r, s] = [], p] = await Promise.all([Promise.all([point(RAIN, t), point(SNOW, t)]).catch(() => []), kPa(t)]);
       if (r != null) values[i] = [t, r, s];
+      pres[i] = p;
     }
   };
   await Promise.all(Array.from({ length: 6 }, worker));
@@ -229,13 +232,13 @@ async function fetchExpected(lat, lon) {
     out.push([v[0], Math.max(r0, v[1] - startRain), Math.max(s0, v[2] - startSnow)]);
   }
   // How many of the forecast times came back, so missing pieces can be flagged
-  return { run, got: out.length - 1, wanted: hours.length, list: out };
+  return { run, got: out.length - 1, wanted: hours.length, list: out, pressure: [startPres, ...pres].filter(Boolean) };
 }
 
 /** The expected amounts for a city, reusing a recent download. */
 async function loadExpected(city) {
   const key = `exp:${city[0]}`, saved = JSON.parse(localStorage.getItem(key) || "null");
-  if (saved?.run && Date.now() - saved.at < HOUR) return saved;
+  if (saved?.pressure && Date.now() - saved.at < HOUR) return saved;
   const result = { at: Date.now(), ...(await fetchExpected(city[2], city[3])) };
   localStorage.setItem(key, JSON.stringify(result));
   return result;
@@ -382,6 +385,19 @@ function offsetAt(anchors, t) {
   if (i === 0) return anchors[0][1];
   const [t0, v0] = anchors[i - 1], [t1, v1] = anchors[i];
   return v0 + ((v1 - v0) * (t - t0)) / (t1 - t0 || 1);
+}
+
+/**
+ * The model's pressure, continued from the station's last reading: the model and the station
+ * can differ by a few tenths, so that difference is carried forward and faded out over a day.
+ */
+function joinPressure(obs, fc) {
+  const last = obs[obs.length - 1];
+  const after = fc.filter(([t]) => t > (last?.[0] ?? Date.now()));
+  const m = last && Charts.valueAt(fc, last[0], 12 * HOUR);
+  if (m == null) return after;
+  const diff = last[1] - m;
+  return [last, ...after.map(([t, v]) => [t, v + diff * Math.max(0, 1 - (t - last[0]) / DAY)])];
 }
 
 /** Merge observations, the official forecast and model output into chart series. */
@@ -566,15 +582,15 @@ const CHARTS = [
     // Humidity sensors can drop out on their own: show that as a gap rather than bridging it
     opts: (s) => ({ obs: s.obs, fc: s.fc, min: 0, max: 100, fmt: (v) => `${Math.round(v)}%`, maxGap: 2.5 * HOUR }),
     read: (s, t, past) => {
-      const v = Charts.valueAt(extend(s.obs, s.fc), t, 2.5 * HOUR);
+      const v = t <= (s.obs.at(-1)?.[0] ?? 0) ? Charts.valueAt(s.obs, t, 2.5 * HOUR) : valueAt(s, t);
       return v == null ? "--" : `${Math.round(v)}%`;
     },
   },
   {
     key: "pressure", title: "Pressure",
-    opts: (s) => ({ obs: s.obs, fc: [], fmt: (v) => v.toFixed(1) }),
+    opts: (s) => ({ obs: s.obs, fc: s.fc || [], fmt: (v) => v.toFixed(1) }),
     read: (s, t) => {
-      const v = Charts.valueAt(s.obs, t) ?? s.obs[s.obs.length - 1]?.[1];
+      const v = valueAt(s, t) ?? s.obs[s.obs.length - 1]?.[1];
       return v == null ? "--" : `${v.toFixed(1)} kPa`;
     },
   },
@@ -821,9 +837,10 @@ function dataStatus() {
   }
 
   const e = check.expected;
-  rows.push(["Rain / snow amounts",
-    !e ? "Loading…" : e.failed ? "Couldn't load" : `Run from ${fmtWhen(e.run)} · ${e.got} of ${e.wanted} times`,
-    !e ? "wait" : !e.failed && e.got >= e.wanted ? "ok" : "bad"]);
+  rows.push(["Rain, snow & pressure",
+    !e ? "Loading…" : e.failed ? "Couldn't load"
+      : `Run from ${fmtWhen(e.run)} · ${e.got} of ${e.wanted} times${e.pressure < e.wanted ? ` (pressure ${e.pressure})` : ""}`,
+    !e ? "wait" : !e.failed && e.got >= e.wanted && e.pressure >= e.wanted ? "ok" : "bad"]);
   return rows;
 }
 
@@ -918,10 +935,11 @@ async function load() {
 
     // Expected rain and snow take a few more seconds; the charts fill in when they arrive
     const city = state.city;
-    loadExpected(city).then(({ list, run, got, wanted }) => {
+    loadExpected(city).then(({ list, run, got, wanted, pressure }) => {
       if (state.city !== city) return;
       state.series.precip.expected = list;
-      state.check.expected = { run, got, wanted };
+      state.series.pressure.fc = joinPressure(state.series.pressure.obs, pressure);
+      state.check.expected = { run, got, wanted, pressure: pressure.length };
       save();
       renderTiles();
       renderStatus();
